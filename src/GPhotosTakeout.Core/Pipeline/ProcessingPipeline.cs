@@ -22,6 +22,7 @@ public sealed class ProcessingPipeline
 {
     private readonly string? _exifToolPath;
     private readonly ILogger _logger;
+    private readonly Lock _placementLock = new();
 
     /// <param name="exifToolPath">Path to exiftool(.exe). If null, metadata writing is skipped.</param>
     /// <param name="logger">Optional logger; defaults to a no-op.</param>
@@ -217,7 +218,7 @@ public sealed class ProcessingPipeline
         }
     }
 
-    private static async Task<FileOutcome> ProcessOneAsync(
+    private async Task<FileOutcome> ProcessOneAsync(
         MatchResult match, ProcessingOptions options, TakeoutArchiveReader reader,
         DateResolver dateResolver, TimezoneResolver tz, OutputPathBuilder pathBuilder,
         HashDeduplicator dedup, AlbumLinker linker, AlbumManifestCollector albumManifest,
@@ -423,7 +424,7 @@ public sealed class ProcessingPipeline
     private static string AlbumEntryPath(ProcessingOptions options, string folder, string fileName) =>
         Path.Combine(options.OutputDirectory, "Albums", OutputPathBuilder.SanitizeAlbum(folder), fileName);
 
-    private static async Task<FileOutcome> PlaceAndTagAsync(
+    private async Task<FileOutcome> PlaceAndTagAsync(
         FileOutcome outcome, string tempPath, string dest, TakeoutJson? json, DateTime? localDate, DateTime? utcDate,
         string? offset, ExifToolPool? exifPool, Counters counters, CancellationToken ct)
     {
@@ -462,19 +463,24 @@ public sealed class ProcessingPipeline
     /// </summary>
     private const int MaxRenameAttempts = 100_000;
 
-    private static string MoveUnique(string tempPath, string dest)
+    private string MoveUnique(string tempPath, string dest)
     {
         for (var attempt = 0; attempt < MaxRenameAttempts; attempt++)
         {
-            var finalDest = MakeUnique(dest);
-            try
+            // On Unix a non-overwriting File.Move may check existence before renaming.
+            // Keep our workers from selecting the same name during that window.
+            lock (_placementLock)
             {
-                LongPath.Move(tempPath, finalDest, overwrite: false);
-                return finalDest;
-            }
-            catch (IOException) when (LongPath.Exists(finalDest))
-            {
-                // Another thread won this name between MakeUnique and Move; pick the next.
+                var finalDest = MakeUnique(dest);
+                try
+                {
+                    LongPath.Move(tempPath, finalDest, overwrite: false);
+                    return finalDest;
+                }
+                catch (IOException) when (LongPath.Exists(finalDest))
+                {
+                    // Another thread won this name between MakeUnique and Move; pick the next.
+                }
             }
         }
 

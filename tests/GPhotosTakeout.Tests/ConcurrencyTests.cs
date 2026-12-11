@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using GPhotosTakeout.Core.Dedup;
 using GPhotosTakeout.Core.Models;
@@ -53,6 +54,7 @@ public class ConcurrencyTests : IDisposable
         // capture month, so every one maps to the same destination path. Under the
         // old MakeUnique+Move race a colliding move threw and silently dropped a file.
         const int n = 40;
+        var expectedHashes = new List<string>();
         const long epoch = 1692108336; // 2023-08-15 UTC
         var zipPath = Path.Combine(_dir, "takeout-001.zip");
         using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
@@ -61,6 +63,7 @@ public class ConcurrencyTests : IDisposable
             {
                 var bytes = new byte[2048];
                 new Random(1000 + i).NextBytes(bytes); // distinct content => not duplicates
+                expectedHashes.Add(Convert.ToHexString(SHA256.HashData(bytes)));
                 AddBinary(zip, $"Takeout/Google Photos/Album{i:D2}/IMG_1234.jpg", bytes);
                 AddText(zip, $"Takeout/Google Photos/Album{i:D2}/IMG_1234.jpg.supplemental-metadata.json", Sidecar(epoch));
             }
@@ -81,8 +84,9 @@ public class ConcurrencyTests : IDisposable
         Assert.Equal(0, report.Duplicates); // all distinct content
 
         var monthDir = Path.Combine(output, "ALL_PHOTOS", "2023", "2023-08");
-        var produced = Directory.EnumerateFiles(monthDir, "IMG_1234*.jpg").Count();
-        Assert.Equal(n, produced); // every distinct photo survived, uniquely named
+        var actualHashes = Directory.EnumerateFiles(monthDir, "IMG_1234*.jpg")
+            .Select(path => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))));
+        Assert.Equal(expectedHashes.Order(), actualHashes.Order());
         Assert.True(Directory.GetFiles(monthDir, "*.part").Length == 0, "no leftover temp files");
     }
 
